@@ -9,15 +9,15 @@ import requests
 from seleniumbase import SB
 
 # 从环境变量获取 Cookie / 账号密码 / TG 配置
-COOKIES_RAW  = (os.environ.get("KATABUMP_COOKIES") or "").strip()       # JSON 数组 或 "k=v; k2=v2"
-COOKIE_FILE  = (os.environ.get("KATABUMP_COOKIE_FILE") or "").strip()    # 可选：Cookie 文件路径
+COOKIES_RAW  = (os.environ.get("KATABUMP_COOKIES") or "").strip()          # JSON 数组 / 对象 / "k=v; k2=v2"
+COOKIE_FILE  = (os.environ.get("KATABUMP_COOKIE_FILE") or "").strip()       # 可选：Cookie 文件路径
 SERVER_ID    = (os.environ.get("KATABUMP_SERVER_ID") or "406308").strip() # 服务器 ID
-EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""                   # 回退/脱敏用
-PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or ""                # 回退用
-TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""                       # tg 通知 chat id(可选)
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""                     # tg 通知 bot token(可选)
+EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""                      # 回退/脱敏用
+PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or ""                   # 回退用
+TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""                          # tg 通知 chat id(可选)
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""                        # tg 通知 bot token(可选)
 
-BASE_URL = "https://dashboard.katabump.com"
+BASE_URL   = "https://dashboard.katabump.com"
 SERVER_URL = f"{BASE_URL}/servers/edit?id={SERVER_ID}"
 
 
@@ -193,8 +193,7 @@ def login_with_cookies(sb) -> bool:
     sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
     time.sleep(5)
 
-    # 等待 Cloudflare / 页面加载完成（最多等 25 秒）
-    for i in range(25):
+    for _ in range(25):
         title = (sb.get_title() or "").strip().lower()
         cur_url = (sb.get_current_url() or "").lower()
         if "/auth/login" in cur_url:
@@ -318,7 +317,7 @@ def login(sb) -> bool:
     return False
 
 
-# ===== 自动续期流程（直达详情页，兼容中英文界面） =====
+# ===== 自动续期流程（直达详情页，JS 兼容中英文界面） =====
 def _read_alert(sb):
     try:
         el = sb.find_element("div.alert", timeout=4)
@@ -344,38 +343,73 @@ def _ensure_on_server_detail(sb) -> bool:
 
 def _open_renew_modal(sb) -> bool:
     print("\n🔄 查找 Renew / 续期 按钮...")
-    renew_btn = None
 
-    # 最多轮询 15 秒等待页面渲染出按钮
-    for _ in range(15):
-        for sel in ('button[data-bs-target="#renew-modal"]', "button.btn.btn-outline-primary"):
-            try:
-                renew_btn = sb.find_element(sel, timeout=1)
-                if renew_btn:
-                    break
-            except Exception:
-                continue
-        if renew_btn:
-            break
+    btn_info = None
+    for _ in range(20):
+        try:
+            btn_info = sb.execute_script("""
+                (function() {
+                    var els = Array.from(document.querySelectorAll('button, a'));
+                    for (var i = 0; i < els.length; i++) {
+                        var el = els[i];
+                        var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
+                        var cls = (el.className || '').toLowerCase();
+                        var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                        if (target.indexOf('renew') !== -1 || txt === 'renew' || txt === '续期' || cls.indexOf('btn-outline-primary') !== -1) {
+                            el.scrollIntoView({behavior: 'instant', block: 'center'});
+                            var r = el.getBoundingClientRect();
+                            return {
+                                found: true,
+                                tag: el.tagName,
+                                text: txt,
+                                x: r.left + r.width / 2,
+                                y: r.top + r.height / 2
+                            };
+                        }
+                    }
+                    return {
+                        found: false,
+                        texts: els.slice(0, 25).map(function(e){ return (e.innerText || e.textContent || '').trim(); }).filter(Boolean)
+                    };
+                })()
+            """)
+        except Exception as e:
+            print(f"  ⚠️ JS 查找异常: {e}")
+            btn_info = None
 
-        for el in sb.find_elements("button, a"):
-            txt = (el.text or "").strip().lower()
-            if txt in ("renew", "续期"):
-                renew_btn = el
-                break
-        if renew_btn:
+        if btn_info and btn_info.get("found"):
+            print(f"  ✅ 找到按钮: <{btn_info.get('tag')}> '{btn_info.get('text')}'")
             break
         time.sleep(1)
 
-    if renew_btn is None:
-        msg = f"未找到 Renew / 续期 按钮 (URL: {sb.get_current_url()}, Title: {sb.get_title()})"
+    if not btn_info or not btn_info.get("found"):
+        sample_texts = (btn_info or {}).get("texts", [])
+        msg = f"未找到 Renew / 续期 按钮 (URL: {sb.get_current_url()}, 候选文本: {sample_texts[:10]})"
         print(f"  ❌ {msg}")
         send_tg_message("❌", "续期失败", msg)
         return False
 
-    sb.execute_script("arguments[0].scrollIntoView({behavior:'smooth', block:'center'});", renew_btn)
-    time.sleep(0.8)
-    renew_btn.click()
+    time.sleep(0.6)
+    try:
+        sb.execute_script("""
+            (function() {
+                var els = Array.from(document.querySelectorAll('button, a'));
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
+                    var cls = (el.className || '').toLowerCase();
+                    var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (target.indexOf('renew') !== -1 || txt === 'renew' || txt === '续期' || cls.indexOf('btn-outline-primary') !== -1) {
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            })()
+        """)
+    except Exception as e:
+        print(f"  ⚠️ 点击按钮异常: {e}")
+
     print("🖱️ 已点击 Renew / 续期 按钮，等待确认框...")
     time.sleep(3)
 

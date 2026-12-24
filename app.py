@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import json
 import time
 import subprocess
@@ -17,9 +18,9 @@ PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or ""                   # 回
 TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""                          # tg 通知 chat id(可选)
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""                        # tg 通知 bot token(可选)
 
-BASE_URL     = "https://dashboard.katabump.com"
+BASE_URL      = "https://dashboard.katabump.com"
 DASHBOARD_URL = f"{BASE_URL}/dashboard"
-SERVER_URL   = f"{BASE_URL}/servers/edit?id={SERVER_ID}"
+SERVER_URL    = f"{BASE_URL}/servers/edit?id={SERVER_ID}"
 
 
 def send_tg_message(status_icon, status_text, time_left=""):
@@ -71,7 +72,6 @@ def _normalize_same_site(val):
 
 
 def _parse_cookies(raw: str):
-    """解析 JSON 数组 / dict / Header 字符串 为 Selenium add_cookie 列表"""
     if not raw:
         return []
     raw = raw.strip()
@@ -156,16 +156,22 @@ def _save_cookies_file(sb):
         print(f"⚠️ 保存 Cookie 文件失败: {e}")
 
 
-def _safe_open(sb, url: str, wait_sec: int = 8):
-    try:
-        sb.driver.get(url)
-    except Exception as e:
-        print(f"⚠️ driver.get 异常 ({url}): {e}")
+def _safe_open(sb, url: str, wait_sec: int = 8) -> bool:
+    for attempt in range(3):
         try:
             sb.uc_open_with_reconnect(url, reconnect_time=6)
-        except Exception as e2:
-            print(f"⚠️ uc_open_with_reconnect 异常 ({url}): {e2}")
-    time.sleep(wait_sec)
+            time.sleep(wait_sec)
+            return True
+        except Exception as e:
+            msg = str(e)
+            print(f"⚠️ 打开页面异常 (第 {attempt + 1}/3 次, {url}): {msg[:180]}")
+            time.sleep(3)
+            if "Connection refused" in msg or "Max retries exceeded" in msg:
+                try:
+                    sb.reconnect(timeout=5)
+                except Exception:
+                    pass
+    return False
 
 
 def _inspect_page(sb):
@@ -179,10 +185,10 @@ def _inspect_page(sb):
     except Exception:
         pass
     try:
-        src = sb.get_page_source() or ""
+        src = sb.driver.page_source or ""
         info["srcLen"] = len(src)
     except Exception:
-        pass
+        src = ""
     try:
         res = sb.execute_script("""
             (function() {
@@ -196,10 +202,15 @@ def _inspect_page(sb):
             info["bodyLen"] = int(res.get("bodyLen") or 0)
     except Exception:
         pass
+    if info["bodyLen"] == 0 and src:
+        plain = re.sub(r"<[^>]+>", " ", src)
+        plain = re.sub(r"\s+", " ", plain).strip()
+        if len(plain) > 200:
+            info["bodyLen"] = len(plain)
     return info
 
 
-def _is_logged_in_and_loaded(sb, info: dict) -> bool:
+def _is_logged_in_and_loaded(info: dict) -> bool:
     url = (info.get("url") or "").split("?")[0].lower()
     if not url or "/auth/login" in url:
         return False
@@ -215,7 +226,8 @@ def login_with_cookies(sb) -> bool:
         return False
 
     print(f"🍪 准备注入 {len(cookies)} 条 Cookie...")
-    _safe_open(sb, BASE_URL + "/auth/login", wait_sec=4)
+    if not _safe_open(sb, BASE_URL + "/auth/login", wait_sec=4):
+        return False
 
     added = 0
     for c in cookies:
@@ -248,15 +260,15 @@ def login_with_cookies(sb) -> bool:
     info = _inspect_page(sb)
     print(f"📄 详情页状态: {info}")
 
-    if _is_logged_in_and_loaded(sb, info):
+    if _is_logged_in_and_loaded(info):
         _save_cookies_file(sb)
         return True
 
-    print("❌ 详情页未加载出有效内容（可能为空白页或被网关拦截）")
+    print("❌ 详情页未加载出有效内容")
     return False
 
 
-# ===== 回退用：账号密码登录（仅当 Cookie 失效且配置了账密时触发） =====
+# ===== 回退用：账号密码登录 =====
 _EXISTS_JS = """
 (function(){
     return document.querySelector('input[name="cf-turnstile-response"]') !== null;
@@ -322,7 +334,8 @@ def login_fallback_password(sb) -> bool:
     if not EMAIL or not PASSWORD:
         return False
     print(f"🌐 回退账密登录: {BASE_URL}/auth/login")
-    _safe_open(sb, BASE_URL + "/auth/login", wait_sec=6)
+    if not _safe_open(sb, BASE_URL + "/auth/login", wait_sec=6):
+        return False
     try:
         sb.wait_for_element('input[type="email"]', timeout=15)
     except Exception:
@@ -344,7 +357,7 @@ def login_fallback_password(sb) -> bool:
     for _ in range(12):
         time.sleep(1)
         info = _inspect_page(sb)
-        if _is_logged_in_and_loaded(sb, info):
+        if _is_logged_in_and_loaded(info):
             _save_cookies_file(sb)
             _safe_open(sb, SERVER_URL, wait_sec=6)
             return True
@@ -355,7 +368,7 @@ def login(sb) -> bool:
     if login_with_cookies(sb):
         return True
     if EMAIL and PASSWORD:
-        print("🔄 Cookie 失效或页面空白，尝试账密登录回退...")
+        print("🔄 Cookie 失效或页面异常，尝试账密登录回退...")
         return login_fallback_password(sb)
     return False
 
@@ -541,7 +554,7 @@ def main():
             renew_server(sb)
         else:
             print("\n❌ 登录或页面加载失败，终止后续续期操作。")
-            send_tg_message("❌", "登录失败", "Cookie 无效或详情页为空白")
+            send_tg_message("❌", "登录失败", "Cookie 无效或驱动连接中断")
 
 
 if __name__ == "__main__":

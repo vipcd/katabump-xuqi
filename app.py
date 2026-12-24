@@ -155,6 +155,53 @@ def _save_cookies_file(sb):
         print(f"⚠️ 保存 Cookie 文件失败: {e}")
 
 
+def _get_page_state(sb):
+    try:
+        return sb.execute_script("""
+            (function() {
+                var body = document.body;
+                var txt = body ? (body.innerText || body.textContent || '').trim() : '';
+                return {
+                    readyState: document.readyState,
+                    title: document.title || '',
+                    url: location.href || '',
+                    bodyLen: txt.length
+                };
+            })()
+        """) or {}
+    except Exception:
+        return {
+            "readyState": "",
+            "title": sb.get_title() or "",
+            "url": sb.get_current_url() or "",
+            "bodyLen": 0,
+        }
+
+
+def _wait_for_page_render(sb, timeout: int = 35):
+    state = {}
+    for i in range(timeout):
+        state = _get_page_state(sb)
+        url = (state.get("url") or "").lower()
+        title = (state.get("title") or "").lower()
+        body_len = int(state.get("bodyLen") or 0)
+        ready = state.get("readyState") or ""
+
+        if "/auth/login" in url and body_len > 20:
+            return state
+        if ready == "complete" and body_len > 80 and "just a moment" not in title:
+            return state
+
+        if i in (10, 22):
+            print(f"⏳ 页面仍在渲染 (第 {i + 1}s, ready={ready}, bodyLen={body_len})，尝试刷新...")
+            try:
+                sb.driver.refresh()
+            except Exception:
+                pass
+        time.sleep(1)
+    return state
+
+
 def _is_logged_in(sb) -> bool:
     cur_url = (sb.get_current_url() or "").split("?")[0].lower()
     if "/auth/login" in cur_url:
@@ -191,24 +238,22 @@ def login_with_cookies(sb) -> bool:
 
     print(f"✅ 成功注入 {added}/{len(cookies)} 条 Cookie，直达服务器详情页...")
     sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
-    time.sleep(5)
+    state = _wait_for_page_render(sb, timeout=35)
 
-    for _ in range(25):
-        title = (sb.get_title() or "").strip().lower()
-        cur_url = (sb.get_current_url() or "").lower()
-        if "/auth/login" in cur_url:
-            print(f"⚠️ Cookie 失效，被重定向回登录页 (URL: {sb.get_current_url()})")
-            return False
-        if title and title != "dashboard.katabump.com" and "just a moment" not in title:
-            break
-        time.sleep(1)
+    cur_url = (state.get("url") or sb.get_current_url() or "").lower()
+    if "/auth/login" in cur_url:
+        print(f"⚠️ Cookie 失效，被重定向回登录页 (URL: {cur_url})")
+        return False
 
     if _is_logged_in(sb):
-        print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title()})")
+        print(
+            f"✅ Cookie 登录成功！(URL: {state.get('url')}, Title: {state.get('title')}, "
+            f"ready={state.get('readyState')}, bodyLen={state.get('bodyLen')})"
+        )
         _save_cookies_file(sb)
         return True
 
-    print(f"⚠️ Cookie 未能进入目标页 (URL: {sb.get_current_url()}, Title: {sb.get_title()})")
+    print(f"⚠️ Cookie 未能进入目标页 (URL: {cur_url}, Title: {state.get('title')})")
     return False
 
 
@@ -303,7 +348,7 @@ def login_fallback_password(sb) -> bool:
         if _is_logged_in(sb):
             _save_cookies_file(sb)
             sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
-            time.sleep(5)
+            _wait_for_page_render(sb, timeout=25)
             return True
     return False
 
@@ -317,10 +362,10 @@ def login(sb) -> bool:
     return False
 
 
-# ===== 自动续期流程（直达详情页，JS 兼容中英文界面） =====
+# ===== 自动续期流程（直达详情页，兼容中英文与空壳重试） =====
 def _read_alert(sb):
     try:
-        el = sb.find_element("div.alert", timeout=4)
+        el = sb.find_element("div.alert", timeout=3)
         return (el.text or "").strip()
     except Exception:
         return ""
@@ -331,7 +376,7 @@ def _ensure_on_server_detail(sb) -> bool:
     if f"id={SERVER_ID}".lower() not in cur_url:
         print(f"🖥️  跳转至服务器详情页: {SERVER_URL}")
         sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
-        time.sleep(5)
+        _wait_for_page_render(sb, timeout=30)
 
     alert_text = _read_alert(sb)
     if alert_text and any(k in alert_text.lower() for k in ("can't renew", "unable", "无法续期", "未到")):
@@ -341,38 +386,60 @@ def _ensure_on_server_detail(sb) -> bool:
     return True
 
 
+def _find_and_click_renew_js(sb, click: bool = False):
+    return sb.execute_script("""
+        (function(doClick) {
+            function collectNodes(root, out) {
+                var nodes = root.querySelectorAll('button, a, [role="button"], input[type="submit"]');
+                for (var i = 0; i < nodes.length; i++) out.push(nodes[i]);
+                var all = root.querySelectorAll('*');
+                for (var j = 0; j < all.length; j++) {
+                    if (all[j].shadowRoot) collectNodes(all[j].shadowRoot, out);
+                }
+            }
+            var els = [];
+            collectNodes(document, els);
+            var texts = [];
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
+                var cls = (el.className || '').toLowerCase();
+                var txt = (el.value || el.innerText || el.textContent || '').trim().toLowerCase();
+                if (txt) texts.push(txt);
+                if (
+                    target.indexOf('renew') !== -1 ||
+                    txt === 'renew' ||
+                    txt === '续期' ||
+                    txt.indexOf('renew') !== -1 ||
+                    txt.indexOf('续期') !== -1 ||
+                    cls.indexOf('btn-outline-primary') !== -1
+                ) {
+                    el.scrollIntoView({behavior: 'instant', block: 'center'});
+                    if (doClick) {
+                        el.click();
+                    }
+                    return { found: true, tag: el.tagName, text: txt, total: els.length, texts: texts.slice(0, 20) };
+                }
+            }
+            var bodyTxt = (document.body && (document.body.innerText || document.body.textContent) || '').trim();
+            return {
+                found: false,
+                total: els.length,
+                bodyLen: bodyTxt.length,
+                readyState: document.readyState,
+                texts: texts.slice(0, 20)
+            };
+        })(arguments[0]);
+    """, click)
+
+
 def _open_renew_modal(sb) -> bool:
     print("\n🔄 查找 Renew / 续期 按钮...")
 
     btn_info = None
-    for _ in range(20):
+    for attempt in range(25):
         try:
-            btn_info = sb.execute_script("""
-                (function() {
-                    var els = Array.from(document.querySelectorAll('button, a'));
-                    for (var i = 0; i < els.length; i++) {
-                        var el = els[i];
-                        var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
-                        var cls = (el.className || '').toLowerCase();
-                        var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                        if (target.indexOf('renew') !== -1 || txt === 'renew' || txt === '续期' || cls.indexOf('btn-outline-primary') !== -1) {
-                            el.scrollIntoView({behavior: 'instant', block: 'center'});
-                            var r = el.getBoundingClientRect();
-                            return {
-                                found: true,
-                                tag: el.tagName,
-                                text: txt,
-                                x: r.left + r.width / 2,
-                                y: r.top + r.height / 2
-                            };
-                        }
-                    }
-                    return {
-                        found: false,
-                        texts: els.slice(0, 25).map(function(e){ return (e.innerText || e.textContent || '').trim(); }).filter(Boolean)
-                    };
-                })()
-            """)
+            btn_info = _find_and_click_renew_js(sb, click=False)
         except Exception as e:
             print(f"  ⚠️ JS 查找异常: {e}")
             btn_info = None
@@ -380,33 +447,29 @@ def _open_renew_modal(sb) -> bool:
         if btn_info and btn_info.get("found"):
             print(f"  ✅ 找到按钮: <{btn_info.get('tag')}> '{btn_info.get('text')}'")
             break
+
+        if attempt in (8, 18):
+            print(f"  ⏳ 未渲染出按钮 (第 {attempt + 1}s, state={btn_info})，尝试重新打开详情页...")
+            try:
+                sb.driver.get(SERVER_URL)
+            except Exception:
+                pass
         time.sleep(1)
 
     if not btn_info or not btn_info.get("found"):
-        sample_texts = (btn_info or {}).get("texts", [])
-        msg = f"未找到 Renew / 续期 按钮 (URL: {sb.get_current_url()}, 候选文本: {sample_texts[:10]})"
+        msg = (
+            f"未找到 Renew / 续期 按钮 (URL: {sb.get_current_url()}, "
+            f"ready={btn_info.get('readyState') if btn_info else ''}, "
+            f"bodyLen={btn_info.get('bodyLen') if btn_info else 0}, "
+            f"候选文本: {btn_info.get('texts', []) if btn_info else []})"
+        )
         print(f"  ❌ {msg}")
         send_tg_message("❌", "续期失败", msg)
         return False
 
     time.sleep(0.6)
     try:
-        sb.execute_script("""
-            (function() {
-                var els = Array.from(document.querySelectorAll('button, a'));
-                for (var i = 0; i < els.length; i++) {
-                    var el = els[i];
-                    var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
-                    var cls = (el.className || '').toLowerCase();
-                    var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    if (target.indexOf('renew') !== -1 || txt === 'renew' || txt === '续期' || cls.indexOf('btn-outline-primary') !== -1) {
-                        el.click();
-                        return true;
-                    }
-                }
-                return false;
-            })()
-        """)
+        _find_and_click_renew_js(sb, click=True)
     except Exception as e:
         print(f"  ⚠️ 点击按钮异常: {e}")
 

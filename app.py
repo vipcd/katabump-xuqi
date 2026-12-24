@@ -11,12 +11,14 @@ from seleniumbase import SB
 # 从环境变量获取 Cookie / 账号密码 / TG 配置
 COOKIES_RAW  = (os.environ.get("KATABUMP_COOKIES") or "").strip()       # JSON 数组 或 "k=v; k2=v2"
 COOKIE_FILE  = (os.environ.get("KATABUMP_COOKIE_FILE") or "").strip()    # 可选：Cookie 文件路径
+SERVER_ID    = (os.environ.get("KATABUMP_SERVER_ID") or "406308").strip() # 服务器 ID
 EMAIL        = os.environ.get("KATABUMP_EMAIL") or ""                   # 回退/脱敏用
 PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or ""                # 回退用
 TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""                       # tg 通知 chat id(可选)
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""                     # tg 通知 bot token(可选)
 
 BASE_URL = "https://dashboard.katabump.com"
+SERVER_URL = f"{BASE_URL}/servers/edit?id={SERVER_ID}"
 
 
 def send_tg_message(status_icon, status_text, time_left=""):
@@ -39,6 +41,7 @@ def send_tg_message(status_icon, status_text, time_left=""):
         f"🇫🇷 katabump 续期通知\n\n"
         f"{status_icon} {status_text}\n"
         f"👤 续期账户: {masked_email}\n"
+        f"🖥️ 服务器ID: {SERVER_ID}\n"
         f"⏱️ 续期时间: {current_time_str}"
     )
     if time_left and time_left != "未知":
@@ -152,10 +155,11 @@ def _save_cookies_file(sb):
         print(f"⚠️ 保存 Cookie 文件失败: {e}")
 
 
-def _is_dashboard(sb) -> bool:
+def _is_logged_in(sb) -> bool:
     cur_url = (sb.get_current_url() or "").split("?")[0].lower()
-    page_title = (sb.get_title() or "").lower()
-    return cur_url.startswith(f"{BASE_URL}/dashboard") or "dashboard | katabump" in page_title
+    if "/auth/login" in cur_url:
+        return False
+    return cur_url.startswith(f"{BASE_URL}/dashboard") or cur_url.startswith(f"{BASE_URL}/servers")
 
 
 def login_with_cookies(sb) -> bool:
@@ -185,16 +189,27 @@ def login_with_cookies(sb) -> bool:
         except Exception:
             pass
 
-    print(f"✅ 成功注入 {added}/{len(cookies)} 条 Cookie，访问 Dashboard...")
-    sb.uc_open_with_reconnect(BASE_URL + "/dashboard", reconnect_time=6)
-    time.sleep(4)
+    print(f"✅ 成功注入 {added}/{len(cookies)} 条 Cookie，直达服务器详情页...")
+    sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
+    time.sleep(5)
 
-    if _is_dashboard(sb):
+    # 等待 Cloudflare / 页面加载完成（最多等 25 秒）
+    for i in range(25):
+        title = (sb.get_title() or "").strip().lower()
+        cur_url = (sb.get_current_url() or "").lower()
+        if "/auth/login" in cur_url:
+            print(f"⚠️ Cookie 失效，被重定向回登录页 (URL: {sb.get_current_url()})")
+            return False
+        if title and title != "dashboard.katabump.com" and "just a moment" not in title:
+            break
+        time.sleep(1)
+
+    if _is_logged_in(sb):
         print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title()})")
         _save_cookies_file(sb)
         return True
 
-    print(f"⚠️ Cookie 未进入 Dashboard (URL: {sb.get_current_url()}, Title: {sb.get_title()})")
+    print(f"⚠️ Cookie 未能进入目标页 (URL: {sb.get_current_url()}, Title: {sb.get_title()})")
     return False
 
 
@@ -286,8 +301,10 @@ def login_fallback_password(sb) -> bool:
 
     for _ in range(12):
         time.sleep(1)
-        if _is_dashboard(sb):
+        if _is_logged_in(sb):
             _save_cookies_file(sb)
+            sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
+            time.sleep(5)
             return True
     return False
 
@@ -301,7 +318,7 @@ def login(sb) -> bool:
     return False
 
 
-# ===== 自动续期流程（兼容中英文界面） =====
+# ===== 自动续期流程（直达详情页，兼容中英文界面） =====
 def _read_alert(sb):
     try:
         el = sb.find_element("div.alert", timeout=4)
@@ -310,47 +327,18 @@ def _read_alert(sb):
         return ""
 
 
-def _goto_server_detail(sb) -> bool:
-    print("\n🖥️  正在进入服务器续期页...")
-    time.sleep(4)
+def _ensure_on_server_detail(sb) -> bool:
+    cur_url = (sb.get_current_url() or "").lower()
+    if f"id={SERVER_ID}".lower() not in cur_url:
+        print(f"🖥️  跳转至服务器详情页: {SERVER_URL}")
+        sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
+        time.sleep(5)
 
     alert_text = _read_alert(sb)
-    if alert_text and any(k in alert_text.lower() for k in ("can't renew", "无法续期", "未到")):
-        print(f"ℹ️  页面顶部提示: {alert_text}")
-        send_tg_message("ℹ️", "未到续期时间", alert_text)
+    if alert_text and any(k in alert_text.lower() for k in ("can't renew", "unable", "无法续期", "未到")):
+        print(f"ℹ️  页面提示: {alert_text}")
+        send_tg_message("⏳", "未到续期时间", alert_text)
         return False
-
-    selectors = [
-        'a[href*="/servers/edit?id="]',
-        'td a[href*="/servers/edit"]',
-        'table a[href*="/servers/edit"]',
-        'table a[href*="/servers/"]',
-        "table td a",
-    ]
-    see_link = None
-    for sel in selectors:
-        try:
-            see_link = sb.find_element(sel, timeout=5)
-            print(f"✅ 通过选择器找到链接: {sel}")
-            break
-        except Exception:
-            continue
-
-    if see_link is None:
-        for a in sb.find_elements("a"):
-            txt = (a.text or "").strip().lower()
-            if txt in ("see", "view", "查看", "管理"):
-                see_link = a
-                print(f"✅ 通过文本 '{txt}' 找到链接")
-                break
-
-    if see_link is None:
-        print("❌ 未找到 'See' / '查看' 链接")
-        return False
-
-    see_link.click()
-    time.sleep(4)
-    print(f"📄 当前页面: {sb.get_current_url()}")
     return True
 
 
@@ -358,35 +346,52 @@ def _open_renew_modal(sb) -> bool:
     print("\n🔄 查找 Renew / 续期 按钮...")
     renew_btn = None
 
-    for sel in ('button[data-bs-target="#renew-modal"]', "button.btn.btn-outline-primary"):
-        try:
-            renew_btn = sb.find_element(sel, timeout=6)
+    # 最多轮询 15 秒等待页面渲染出按钮
+    for _ in range(15):
+        for sel in ('button[data-bs-target="#renew-modal"]', "button.btn.btn-outline-primary"):
+            try:
+                renew_btn = sb.find_element(sel, timeout=1)
+                if renew_btn:
+                    break
+            except Exception:
+                continue
+        if renew_btn:
             break
-        except Exception:
-            continue
 
-    if renew_btn is None:
         for el in sb.find_elements("button, a"):
             txt = (el.text or "").strip().lower()
             if txt in ("renew", "续期"):
                 renew_btn = el
                 break
+        if renew_btn:
+            break
+        time.sleep(1)
 
     if renew_btn is None:
-        print("  ❌ 未找到 Renew / 续期 按钮")
+        msg = f"未找到 Renew / 续期 按钮 (URL: {sb.get_current_url()}, Title: {sb.get_title()})"
+        print(f"  ❌ {msg}")
+        send_tg_message("❌", "续期失败", msg)
         return False
 
     sb.execute_script("arguments[0].scrollIntoView({behavior:'smooth', block:'center'});", renew_btn)
     time.sleep(0.8)
     renew_btn.click()
+    print("🖱️ 已点击 Renew / 续期 按钮，等待确认框...")
     time.sleep(3)
 
     try:
-        sb.find_element("div.modal.show", timeout=5)
+        sb.find_element("div.modal.show", timeout=6)
         print("✅ 续期模态框已弹出")
         return True
     except Exception:
-        print("⚠️ 未检测到模态框弹出（可能已直接提交或页面结构不同）")
+        alert_text = _read_alert(sb)
+        if alert_text:
+            print(f"📩 页面提示: {alert_text}")
+            send_tg_message("ℹ️", "续期操作已触发", alert_text)
+        else:
+            msg = "点击 Renew 后未检测到模态框弹出"
+            print(f"⚠️ {msg}")
+            send_tg_message("⚠️", "续期结果待确认", msg)
         return False
 
 
@@ -441,7 +446,7 @@ def renew_server(sb):
     print("  开始自动续期流程")
     print("#" * 25)
 
-    if not _goto_server_detail(sb):
+    if not _ensure_on_server_detail(sb):
         return
     if not _open_renew_modal(sb):
         return

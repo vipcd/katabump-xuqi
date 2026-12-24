@@ -17,8 +17,9 @@ PASSWORD     = os.environ.get("KATABUMP_PASSWORD") or ""                   # 回
 TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""                          # tg 通知 chat id(可选)
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""                        # tg 通知 bot token(可选)
 
-BASE_URL   = "https://dashboard.katabump.com"
-SERVER_URL = f"{BASE_URL}/servers/edit?id={SERVER_ID}"
+BASE_URL     = "https://dashboard.katabump.com"
+DASHBOARD_URL = f"{BASE_URL}/dashboard"
+SERVER_URL   = f"{BASE_URL}/servers/edit?id={SERVER_ID}"
 
 
 def send_tg_message(status_icon, status_text, time_left=""):
@@ -155,58 +156,56 @@ def _save_cookies_file(sb):
         print(f"⚠️ 保存 Cookie 文件失败: {e}")
 
 
-def _get_page_state(sb):
+def _safe_open(sb, url: str, wait_sec: int = 8):
     try:
-        return sb.execute_script("""
-            (function() {
-                var body = document.body;
-                var txt = body ? (body.innerText || body.textContent || '').trim() : '';
-                return {
-                    readyState: document.readyState,
-                    title: document.title || '',
-                    url: location.href || '',
-                    bodyLen: txt.length
-                };
-            })()
-        """) or {}
+        sb.driver.get(url)
+    except Exception as e:
+        print(f"⚠️ driver.get 异常 ({url}): {e}")
+        try:
+            sb.uc_open_with_reconnect(url, reconnect_time=6)
+        except Exception as e2:
+            print(f"⚠️ uc_open_with_reconnect 异常 ({url}): {e2}")
+    time.sleep(wait_sec)
+
+
+def _inspect_page(sb):
+    info = {"url": "", "title": "", "ready": "", "bodyLen": 0, "srcLen": 0}
+    try:
+        info["url"] = sb.get_current_url() or ""
     except Exception:
-        return {
-            "readyState": "",
-            "title": sb.get_title() or "",
-            "url": sb.get_current_url() or "",
-            "bodyLen": 0,
-        }
+        pass
+    try:
+        info["title"] = sb.get_title() or ""
+    except Exception:
+        pass
+    try:
+        src = sb.get_page_source() or ""
+        info["srcLen"] = len(src)
+    except Exception:
+        pass
+    try:
+        res = sb.execute_script("""
+            (function() {
+                var b = document.body;
+                var t = b ? (b.innerText || b.textContent || '').trim() : '';
+                return { ready: document.readyState || '', bodyLen: t.length };
+            })()
+        """)
+        if isinstance(res, dict):
+            info["ready"] = res.get("ready", "")
+            info["bodyLen"] = int(res.get("bodyLen") or 0)
+    except Exception:
+        pass
+    return info
 
 
-def _wait_for_page_render(sb, timeout: int = 35):
-    state = {}
-    for i in range(timeout):
-        state = _get_page_state(sb)
-        url = (state.get("url") or "").lower()
-        title = (state.get("title") or "").lower()
-        body_len = int(state.get("bodyLen") or 0)
-        ready = state.get("readyState") or ""
-
-        if "/auth/login" in url and body_len > 20:
-            return state
-        if ready == "complete" and body_len > 80 and "just a moment" not in title:
-            return state
-
-        if i in (10, 22):
-            print(f"⏳ 页面仍在渲染 (第 {i + 1}s, ready={ready}, bodyLen={body_len})，尝试刷新...")
-            try:
-                sb.driver.refresh()
-            except Exception:
-                pass
-        time.sleep(1)
-    return state
-
-
-def _is_logged_in(sb) -> bool:
-    cur_url = (sb.get_current_url() or "").split("?")[0].lower()
-    if "/auth/login" in cur_url:
+def _is_logged_in_and_loaded(sb, info: dict) -> bool:
+    url = (info.get("url") or "").split("?")[0].lower()
+    if not url or "/auth/login" in url:
         return False
-    return cur_url.startswith(f"{BASE_URL}/dashboard") or cur_url.startswith(f"{BASE_URL}/servers")
+    if not (url.startswith(DASHBOARD_URL.lower()) or url.startswith(f"{BASE_URL.lower()}/servers")):
+        return False
+    return (info.get("bodyLen", 0) > 0) or (info.get("srcLen", 0) > 500)
 
 
 def login_with_cookies(sb) -> bool:
@@ -216,8 +215,7 @@ def login_with_cookies(sb) -> bool:
         return False
 
     print(f"🍪 准备注入 {len(cookies)} 条 Cookie...")
-    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=6)
-    time.sleep(3)
+    _safe_open(sb, BASE_URL + "/auth/login", wait_sec=4)
 
     added = 0
     for c in cookies:
@@ -236,24 +234,25 @@ def login_with_cookies(sb) -> bool:
         except Exception:
             pass
 
-    print(f"✅ 成功注入 {added}/{len(cookies)} 条 Cookie，直达服务器详情页...")
-    sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
-    state = _wait_for_page_render(sb, timeout=35)
+    print(f"✅ 成功注入 {added}/{len(cookies)} 条 Cookie，先访问 Dashboard 建立会话...")
+    _safe_open(sb, DASHBOARD_URL, wait_sec=6)
+    info = _inspect_page(sb)
+    print(f"📄 Dashboard 状态: {info}")
 
-    cur_url = (state.get("url") or sb.get_current_url() or "").lower()
-    if "/auth/login" in cur_url:
-        print(f"⚠️ Cookie 失效，被重定向回登录页 (URL: {cur_url})")
+    if "/auth/login" in (info.get("url") or "").lower():
+        print("⚠️ Cookie 失效，被重定向回登录页")
         return False
 
-    if _is_logged_in(sb):
-        print(
-            f"✅ Cookie 登录成功！(URL: {state.get('url')}, Title: {state.get('title')}, "
-            f"ready={state.get('readyState')}, bodyLen={state.get('bodyLen')})"
-        )
+    print(f"➡️ 跳转服务器详情页: {SERVER_URL}")
+    _safe_open(sb, SERVER_URL, wait_sec=6)
+    info = _inspect_page(sb)
+    print(f"📄 详情页状态: {info}")
+
+    if _is_logged_in_and_loaded(sb, info):
         _save_cookies_file(sb)
         return True
 
-    print(f"⚠️ Cookie 未能进入目标页 (URL: {cur_url}, Title: {state.get('title')})")
+    print("❌ 详情页未加载出有效内容（可能为空白页或被网关拦截）")
     return False
 
 
@@ -323,8 +322,7 @@ def login_fallback_password(sb) -> bool:
     if not EMAIL or not PASSWORD:
         return False
     print(f"🌐 回退账密登录: {BASE_URL}/auth/login")
-    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
-    time.sleep(5)
+    _safe_open(sb, BASE_URL + "/auth/login", wait_sec=6)
     try:
         sb.wait_for_element('input[type="email"]', timeout=15)
     except Exception:
@@ -345,10 +343,10 @@ def login_fallback_password(sb) -> bool:
 
     for _ in range(12):
         time.sleep(1)
-        if _is_logged_in(sb):
+        info = _inspect_page(sb)
+        if _is_logged_in_and_loaded(sb, info):
             _save_cookies_file(sb)
-            sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
-            _wait_for_page_render(sb, timeout=25)
+            _safe_open(sb, SERVER_URL, wait_sec=6)
             return True
     return False
 
@@ -357,12 +355,12 @@ def login(sb) -> bool:
     if login_with_cookies(sb):
         return True
     if EMAIL and PASSWORD:
-        print("🔄 Cookie 失效，尝试账密登录回退...")
+        print("🔄 Cookie 失效或页面空白，尝试账密登录回退...")
         return login_fallback_password(sb)
     return False
 
 
-# ===== 自动续期流程（直达详情页，兼容中英文与空壳重试） =====
+# ===== 自动续期流程 =====
 def _read_alert(sb):
     try:
         el = sb.find_element("div.alert", timeout=3)
@@ -371,75 +369,36 @@ def _read_alert(sb):
         return ""
 
 
-def _ensure_on_server_detail(sb) -> bool:
-    cur_url = (sb.get_current_url() or "").lower()
-    if f"id={SERVER_ID}".lower() not in cur_url:
-        print(f"🖥️  跳转至服务器详情页: {SERVER_URL}")
-        sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
-        _wait_for_page_render(sb, timeout=30)
-
-    alert_text = _read_alert(sb)
-    if alert_text and any(k in alert_text.lower() for k in ("can't renew", "unable", "无法续期", "未到")):
-        print(f"ℹ️  页面提示: {alert_text}")
-        send_tg_message("⏳", "未到续期时间", alert_text)
-        return False
-    return True
-
-
-def _find_and_click_renew_js(sb, click: bool = False):
-    return sb.execute_script("""
-        (function(doClick) {
-            function collectNodes(root, out) {
-                var nodes = root.querySelectorAll('button, a, [role="button"], input[type="submit"]');
-                for (var i = 0; i < nodes.length; i++) out.push(nodes[i]);
-                var all = root.querySelectorAll('*');
-                for (var j = 0; j < all.length; j++) {
-                    if (all[j].shadowRoot) collectNodes(all[j].shadowRoot, out);
-                }
-            }
-            var els = [];
-            collectNodes(document, els);
-            var texts = [];
-            for (var i = 0; i < els.length; i++) {
-                var el = els[i];
-                var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
-                var cls = (el.className || '').toLowerCase();
-                var txt = (el.value || el.innerText || el.textContent || '').trim().toLowerCase();
-                if (txt) texts.push(txt);
-                if (
-                    target.indexOf('renew') !== -1 ||
-                    txt === 'renew' ||
-                    txt === '续期' ||
-                    txt.indexOf('renew') !== -1 ||
-                    txt.indexOf('续期') !== -1 ||
-                    cls.indexOf('btn-outline-primary') !== -1
-                ) {
-                    el.scrollIntoView({behavior: 'instant', block: 'center'});
-                    if (doClick) {
-                        el.click();
-                    }
-                    return { found: true, tag: el.tagName, text: txt, total: els.length, texts: texts.slice(0, 20) };
-                }
-            }
-            var bodyTxt = (document.body && (document.body.innerText || document.body.textContent) || '').trim();
-            return {
-                found: false,
-                total: els.length,
-                bodyLen: bodyTxt.length,
-                readyState: document.readyState,
-                texts: texts.slice(0, 20)
-            };
-        })(arguments[0]);
-    """, click)
-
-
 def _open_renew_modal(sb) -> bool:
     print("\n🔄 查找 Renew / 续期 按钮...")
-
     btn_info = None
-    for attempt in range(25):
+    for _ in range(12):
         try:
-            btn_info = _find_and_click_renew_js(sb, click=False)
+            btn_info = sb.execute_script("""
+                (function() {
+                    var els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]'));
+                    var texts = [];
+                    for (var i = 0; i < els.length; i++) {
+                        var el = els[i];
+                        var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
+                        var cls = (el.className || '').toLowerCase();
+                        var txt = (el.value || el.innerText || el.textContent || '').trim().toLowerCase();
+                        if (txt) texts.push(txt);
+                        if (
+                            target.indexOf('renew') !== -1 ||
+                            txt === 'renew' ||
+                            txt === '续期' ||
+                            txt.indexOf('renew') !== -1 ||
+                            txt.indexOf('续期') !== -1 ||
+                            cls.indexOf('btn-outline-primary') !== -1
+                        ) {
+                            el.scrollIntoView({behavior: 'instant', block: 'center'});
+                            return { found: true, tag: el.tagName, text: txt, texts: texts.slice(0, 20) };
+                        }
+                    }
+                    return { found: false, texts: texts.slice(0, 20) };
+                })()
+            """)
         except Exception as e:
             print(f"  ⚠️ JS 查找异常: {e}")
             btn_info = None
@@ -447,29 +406,40 @@ def _open_renew_modal(sb) -> bool:
         if btn_info and btn_info.get("found"):
             print(f"  ✅ 找到按钮: <{btn_info.get('tag')}> '{btn_info.get('text')}'")
             break
-
-        if attempt in (8, 18):
-            print(f"  ⏳ 未渲染出按钮 (第 {attempt + 1}s, state={btn_info})，尝试重新打开详情页...")
-            try:
-                sb.driver.get(SERVER_URL)
-            except Exception:
-                pass
         time.sleep(1)
 
     if not btn_info or not btn_info.get("found"):
-        msg = (
-            f"未找到 Renew / 续期 按钮 (URL: {sb.get_current_url()}, "
-            f"ready={btn_info.get('readyState') if btn_info else ''}, "
-            f"bodyLen={btn_info.get('bodyLen') if btn_info else 0}, "
-            f"候选文本: {btn_info.get('texts', []) if btn_info else []})"
-        )
+        info = _inspect_page(sb)
+        msg = f"未找到 Renew / 续期 按钮 (state={info}, 候选={btn_info.get('texts', []) if btn_info else []})"
         print(f"  ❌ {msg}")
         send_tg_message("❌", "续期失败", msg)
         return False
 
     time.sleep(0.6)
     try:
-        _find_and_click_renew_js(sb, click=True)
+        sb.execute_script("""
+            (function() {
+                var els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]'));
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var target = (el.getAttribute('data-bs-target') || '').toLowerCase();
+                    var cls = (el.className || '').toLowerCase();
+                    var txt = (el.value || el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (
+                        target.indexOf('renew') !== -1 ||
+                        txt === 'renew' ||
+                        txt === '续期' ||
+                        txt.indexOf('renew') !== -1 ||
+                        txt.indexOf('续期') !== -1 ||
+                        cls.indexOf('btn-outline-primary') !== -1
+                    ) {
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            })()
+        """)
     except Exception as e:
         print(f"  ⚠️ 点击按钮异常: {e}")
 
@@ -498,7 +468,7 @@ def _submit_renew(sb):
         submit = sb.find_element("div.modal.show div.modal-footer button.btn.btn-primary", timeout=8)
         submit.click()
     except Exception:
-        clicked = sb.execute_script("""
+        sb.execute_script("""
             (function(){
                 var modal = document.querySelector('div.modal.show') || document;
                 var btns = modal.querySelectorAll('button');
@@ -512,30 +482,19 @@ def _submit_renew(sb):
                 return false;
             })()
         """)
-        if not clicked:
-            print("⚠️ 未找到模态框内的确认按钮")
     time.sleep(8)
 
 
 def _check_renew_result(sb):
     print("\n📋 检查续期结果...")
-    alert_text = _read_alert(sb)
-    if not alert_text:
-        time.sleep(3)
-        alert_text = _read_alert(sb)
-
-    if alert_text:
-        print(f"📩 页面提示: {alert_text}")
-        low = alert_text.lower()
-        if any(kw in low for kw in ("can't renew", "unable", "无法续期", "未到")):
-            send_tg_message("⏳", "未到续期时间", alert_text)
-        elif any(kw in low for kw in ("renewed", "success", "extended", "成功", "已续期")):
-            send_tg_message("✅", "续期成功", alert_text)
-        else:
-            send_tg_message("ℹ️", "续期操作已执行", alert_text)
+    alert_text = _read_alert(sb) or ""
+    low = alert_text.lower()
+    if any(kw in low for kw in ("can't renew", "unable", "无法续期", "未到")):
+        send_tg_message("⏳", "未到续期时间", alert_text)
+    elif any(kw in low for kw in ("renewed", "success", "extended", "成功", "已续期")):
+        send_tg_message("✅", "续期成功", alert_text)
     else:
-        print("ℹ️ 未检测到明确的提示框，可能续期操作未生效")
-        send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
+        send_tg_message("ℹ️", "续期操作已执行", alert_text or "未检测到明确提示")
 
 
 def renew_server(sb):
@@ -543,8 +502,12 @@ def renew_server(sb):
     print("  开始自动续期流程")
     print("#" * 25)
 
-    if not _ensure_on_server_detail(sb):
+    alert_text = _read_alert(sb)
+    if alert_text and any(k in alert_text.lower() for k in ("can't renew", "unable", "无法续期", "未到")):
+        print(f"ℹ️  页面提示: {alert_text}")
+        send_tg_message("⏳", "未到续期时间", alert_text)
         return
+
     if not _open_renew_modal(sb):
         return
     _submit_renew(sb)
@@ -577,8 +540,8 @@ def main():
         if login(sb):
             renew_server(sb)
         else:
-            print("\n❌ 登录失败，终止后续续期操作。")
-            send_tg_message("❌", "登录失败", "Cookie 无效或未配置")
+            print("\n❌ 登录或页面加载失败，终止后续续期操作。")
+            send_tg_message("❌", "登录失败", "Cookie 无效或详情页为空白")
 
 
 if __name__ == "__main__":
